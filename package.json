@@ -46,7 +46,7 @@
     "examples/*"
   ],
   "scripts": {
-    "build": "tsup && npm run build -w @wsi/forest-example && npm run build -w @wsi/courier-example && npm run build -w @wsi/ferry-example && npm run build -w @wsi/town-example",
+    "build": "tsup && npm run build -w @wsi/forest-example && npm run build -w @wsi/courier-example && npm run build -w @wsi/ferry-example && npm run build -w @wsi/town-example && npm run build -w @wsi/minecraft-example",
     "docs": "typedoc",
     "clean": "rm -rf dist docs",
     "release": "tsup && node scripts/publish.mjs",
@@ -55,7 +55,8 @@
     "forest": "npm run start -w @wsi/forest-example --",
     "courier": "npm run start -w @wsi/courier-example --",
     "ferry": "npm run start -w @wsi/ferry-example --",
-    "town": "npm run start -w @wsi/town-example --"
+    "town": "npm run start -w @wsi/town-example --",
+    "minecraft": "npm run start -w @wsi/minecraft-example --"
   },
   "engines": {
     "node": ">=20"

@@ -106,6 +106,25 @@ describe("AgentServer", () => {
     await agents.close();
   });
 
+  it("answers a stray wait with the view instead of spending the retry", async () => {
+    const world = new TinyWorld();
+    const events: AgentEvent[] = [];
+    const agents = new AgentServer({
+      inline: createTestPlatform([
+        { name: "wait", arguments: {} },
+        { name: "move", arguments: { dx: 2 } },
+      ]),
+      onEvent: (event) => events.push(event),
+    });
+    const agent = await agents.start(world, { playerId: ADA });
+    const result = await agent.turn();
+    expect(result.action).toBe("move");
+    expect(result.attempts).toBe(1);
+    expect(world.x).toBe(2);
+    expect(events.some((event) => event.type === "retry")).toBe(false);
+    await agents.close();
+  });
+
   it("throws TurnFailedError with both attempts", async () => {
     const world = new TinyWorld();
     const agents = new AgentServer({
@@ -166,7 +185,8 @@ describe("AgentServer", () => {
     await agents.start(new TinyWorld(), { playerId: ADA, goal: "Collect wood", instructions: "Stay calm." });
     expect(goal).toBe("Collect wood");
     expect(instructions).toContain("Stay calm.");
-    expect(instructions).toContain("call wait first");
+    expect(instructions).toContain("wait and see are not tools you can call");
+    expect(instructions).not.toContain("call wait first");
     expect(instructions).toContain("done list");
     await agents.close();
   });
