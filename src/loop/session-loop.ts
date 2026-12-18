@@ -182,6 +182,16 @@ export class SessionLoop {
       ];
 
       let action = await this.decideAction(actionTools, messages, usage);
+      if (action.name === "wait" || action.name === "see") {
+        // A stray wait or see gets the view back and one reminder, without spending the retry.
+        messages.push({ role: "assistant", content: `Called ${action.name}(${JSON.stringify(action.arguments)})` });
+        messages.push({ role: "tool", name: action.name, content: waitResult.text });
+        messages.push({
+          role: "user",
+          content: "That is the current view; the platform already read it for you. wait and see are not actions.\nCall exactly one of your action tools now.",
+        });
+        action = await this.decideAction(actionTools, messages, usage);
+      }
       let result: ToolPayload | undefined;
       let firstError: string;
       if (action.name === "wait" || action.name === "see") {

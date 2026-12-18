@@ -324,6 +324,7 @@ const agents = new AgentServer({
 | `examples/forest` | Two villagers, reflected methods |
 | `examples/courier` | Zod arguments and a goal |
 | `examples/ferry` | One passenger chosen each turn |
+| `examples/minecraft` | A Mineflayer bot on a Minecraft Java Edition server ([guide](examples/minecraft/README.md)) |
 
 ```sh
 npm install
@@ -332,6 +333,7 @@ npm run build
 npm run forest
 npm run courier
 npm run ferry
+npm run minecraft -- --offline
 ```
 
 Each example replays a script. Forest and ferry can also call the hosted platform:

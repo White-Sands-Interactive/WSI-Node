@@ -1,0 +1,17 @@
+{
+	"schemaVersion": 1,
+	"id": "wsi-bridge",
+	"version": "${version}",
+	"name": "White Sands Bridge",
+	"description": "Lets a White Sands AI player drive this Minecraft client through a local-only HTTP port (127.0.0.1).",
+	"authors": ["White Sands Interactive"],
+	"license": "MIT",
+	"environment": "client",
+	"entrypoints": { "client": ["com.whitesands.bridge.BridgeClient"] },
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~26.4",
+		"java": ">=25",
+		"fabric-api": "*"
+	}
+}
