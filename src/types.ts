@@ -1,6 +1,14 @@
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { Logger } from "./logger.js";
-import type { AttemptRecord, Relationship, StepRecord, TokenUsage, ToolDescriptor, TurnReport } from "./protocol.js";
+import type {
+  AttemptRecord,
+  Relationship,
+  StepRecord,
+  Subgoal,
+  TokenUsage,
+  ToolDescriptor,
+  TurnReport,
+} from "./protocol.js";
 
 export type TurnResult = {
   action: string;
@@ -27,11 +35,25 @@ export type AgentEvent =
       error: string;
     }
   | {
+      /** The platform ended the session on its own. turn() now throws SessionEndedError. */
+      type: "sessionEnded";
+      sessionId: string;
+      error: string;
+    }
+  | {
       type: "turnFailed";
       sessionId: string;
       error: string;
       action?: string;
       args?: Record<string, unknown>;
+    }
+  | {
+      /** The model added, updated or completed a subgoal. `error` is set when the call was refused. */
+      type: "subgoal";
+      sessionId: string;
+      action: string;
+      args: Record<string, unknown>;
+      error?: string;
     }
   | {
       /** The character chose to remember a fact. Needs `memory: true`. */
@@ -51,7 +73,12 @@ export type AgentEvent =
       because: string;
     }
   | { type: "disconnected" }
-  | { type: "reconnected" };
+  | { type: "reconnected" }
+  | {
+      /** The SDK stopped trying to reconnect. Every session has ended, and turn() throws ConnectionLostError. */
+      type: "connectionLost";
+      error: string;
+    };
 
 export type EventListener = (event: AgentEvent) => void;
 
@@ -81,14 +108,19 @@ export type AgentHandle = {
   observe(text: string, about?: string): void;
   /** How the character feels about each person it knows, keyed by lower-case name. */
   relationships(): Record<string, Relationship>;
+  /** The subgoals the model is working on in this session. */
+  subgoals(): Subgoal[];
+  /** True while a turn is being played. */
+  isBusy(): boolean;
 };
 
 export type StartOptions = {
   /**
    * Character to play. Copy the id from the Players page.
    * The platform key belongs to the game; this id selects the character.
+   * Required, except with an `inline` platform.
    */
-  playerId: string;
+  playerId?: string;
   /** Label stored with the session. Defaults to the class name. */
   name?: string;
   /** Added to the model prompt for this player only. */
@@ -116,6 +148,10 @@ export type StartSessionRequest = {
   tools: ToolDescriptor[];
   instructions: string;
   goal?: string;
+  /** How many actions one turn may play. 1 when omitted. */
+  maxActions?: number;
+  /** false takes the subgoal tools away. */
+  subgoals?: boolean;
   logger?: Logger;
   transport: Transport;
   onTurnResult: (result: TurnReport) => void;
@@ -160,11 +196,11 @@ export type AgentServerOptions = {
   logger?: Logger;
   /**
    * SQLite file of actions each character has already called.
-   * Later views include that session's `done` list.
+   * Later views include that session's `done` list. A session's rows are deleted when it ends.
    * Defaults to `.wsi/agent-memory.sqlite` in the current directory.
    * Pass false to keep no action history.
    */
   memoryPath?: string | false;
 };
 
-export type { AttemptRecord, Relationship, StepRecord, TokenUsage, ToolDescriptor, TurnReport };
+export type { AttemptRecord, Relationship, StepRecord, Subgoal, TokenUsage, ToolDescriptor, TurnReport };

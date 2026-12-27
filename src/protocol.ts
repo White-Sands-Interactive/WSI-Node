@@ -3,7 +3,7 @@
  */
 
 export const PROTOCOL_VERSION = 1;
-export const SDK_VERSION = "1.3.0";
+export const SDK_VERSION = "1.4.0";
 
 /** How long a disconnected session can be resumed. Shared by both sides. */
 export const SESSION_RESUME_GRACE_MS = 30_000;
@@ -26,6 +26,8 @@ export type ToolDescriptor = {
 export type TokenUsage = {
   promptTokens: number;
   completionTokens: number;
+  /** The model id that answered. After a fallback this is the fallback, not the character's model. */
+  model?: string;
 };
 
 export type AttemptRecord = {
@@ -53,6 +55,13 @@ export type StepRecord = {
   args: Record<string, unknown>;
   result?: unknown;
   error?: string;
+};
+
+/** One active subgoal the model set for this session. `progress` holds its newest notes, oldest first. */
+export type Subgoal = {
+  id: string;
+  objective: string;
+  progress: string[];
 };
 
 /** How a character feels about one person. affinity runs from -100 to 100. */
@@ -115,6 +124,8 @@ export type Envelope =
   | {
       type: "session_stopped";
       sessionId: string;
+      /** Set when the platform ended the session on its own. */
+      error?: string;
     }
   | {
       type: "mcp";

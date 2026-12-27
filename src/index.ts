@@ -3,6 +3,7 @@ export {
   ConnectionLostError,
   PlatformAuthError,
   ProtocolVersionError,
+  SessionEndedError,
   TurnFailedError,
   TurnTimeoutError,
 } from "./errors.js";
@@ -18,6 +19,6 @@ export type {
   TurnOptions,
   TurnResult,
 } from "./types.js";
-export type { AttemptRecord, Relationship, StepRecord, TokenUsage } from "./protocol.js";
+export type { AttemptRecord, Relationship, StepRecord, Subgoal, TokenUsage } from "./protocol.js";
 export { World, Character } from "./world.js";
-export type { Activity, Body, Position, WorldEvent, WorldOptions } from "./world.js";
+export type { Activity, Body, CharacterAction, Position, Thing, WorldEvent, WorldOptions } from "./world.js";

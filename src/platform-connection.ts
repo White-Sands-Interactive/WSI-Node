@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import WebSocket from "ws";
-import { ConnectionLostError, PlatformAuthError, ProtocolVersionError } from "./errors.js";
+import { ConnectionLostError, PlatformAuthError, ProtocolVersionError, SessionEndedError } from "./errors.js";
 import type { Logger } from "./logger.js";
 import { log } from "./logger.js";
 import {
@@ -21,6 +21,10 @@ export type PlatformConnectionHandlers = {
   onDisconnect?: () => void;
   onReconnect?: () => void;
   onError?: (error: Error) => void;
+  /** Reconnecting stopped for good: out of attempts, or the platform refused the login. */
+  onGiveUp?: (reason: string) => void;
+  /** The platform refused to resume a session after a reconnect: it no longer has it. */
+  onSessionLost?: (sessionId: string, message: string) => void;
   sessions?: () => ResumableSession[];
 };
 
@@ -77,6 +81,16 @@ export class PlatformConnection {
     this.everConnected = true;
     this.reconnectAttempt = 0;
     return account;
+  }
+
+  /** Close the socket for good, without failing the turns that wait on it. */
+  interrupt(): void {
+    this.closed = true;
+    this.stopHeartbeat();
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+    this.failWaiters(new Error("platform connection closed"));
+    this.ws?.terminate();
   }
 
   send(envelope: Envelope): void {
@@ -167,6 +181,8 @@ export class PlatformConnection {
       });
 
       ws.on("message", (data) => {
+        // A replaced socket has nothing more to say.
+        if (settled && this.ws !== ws) return;
         let envelope: Envelope;
         try {
           envelope = JSON.parse(data.toString()) as Envelope;
@@ -213,6 +229,8 @@ export class PlatformConnection {
       });
 
       ws.on("close", () => {
+        // A socket that was already replaced must not start another reconnect.
+        if (settled && this.ws !== ws) return;
         this.stopHeartbeat();
         if (this.ws === ws) this.ws = null;
         if (!settled) fail(new Error("platform connection closed before hello"));
@@ -220,6 +238,9 @@ export class PlatformConnection {
           this.failWaiters(new Error("platform connection closed"));
           return;
         }
+        this.failWaiters(new Error("platform connection closed"), ":resume");
+        // A failed attempt to reconnect is not another disconnect.
+        if (this.reconnecting) return;
         this.handlers.onDisconnect?.();
         this.scheduleReconnect();
       });
@@ -251,7 +272,7 @@ export class PlatformConnection {
       if (!waiter) return;
       this.pending.delete(`session:${envelope.sessionId}:resume`);
       if (envelope.type === "resume_err") {
-        waiter.reject(new ConnectionLostError(envelope.message));
+        waiter.reject(new SessionEndedError(envelope.message));
         return;
       }
       waiter.resolve(envelope);
@@ -264,6 +285,7 @@ export class PlatformConnection {
       this.closed = true;
       const error = new ConnectionLostError("Could not reconnect to the platform");
       this.handlers.onError?.(error);
+      this.handlers.onGiveUp?.(error.message);
       this.failWaiters(error);
       return;
     }
@@ -279,8 +301,10 @@ export class PlatformConnection {
   }
 
   private async reconnect(): Promise<void> {
+    let ws: WebSocket | null = null;
     try {
       await this.openSocket();
+      ws = this.ws;
       this.everConnected = true;
       this.reconnectAttempt = 0;
       this.reconnecting = false;
@@ -295,16 +319,33 @@ export class PlatformConnection {
           sessionId: session.sessionId,
           sessionToken: session.sessionToken,
         });
-        await resumed;
+        try {
+          await resumed;
+        } catch (error) {
+          // The platform restarted or let the session expire. The connection
+          // is fine; only this session is gone, and the game can start a new one.
+          if (!(error instanceof SessionEndedError)) throw error;
+          this.handlers.onSessionLost?.(session.sessionId, error.message);
+        }
       }
       this.handlers.onReconnect?.();
     } catch (error) {
+      // This attempt's socket dropped after hello, so its close handler already scheduled the next one.
+      if (ws && this.ws !== ws) return;
       this.reconnecting = false;
-      if (this.closed) return;
       const wrapped = error instanceof Error ? error : new Error(String(error));
-      if (wrapped instanceof PlatformAuthError || wrapped instanceof ProtocolVersionError) {
+      // A refused login closes the connection too, so look for it before treating closed as "the game closed us".
+      const refused = wrapped instanceof PlatformAuthError || wrapped instanceof ProtocolVersionError;
+      if (this.closed && !refused) return;
+      // Drop the socket this attempt opened before trying again.
+      const stale = this.ws;
+      this.ws = null;
+      this.stopHeartbeat();
+      stale?.terminate();
+      if (refused) {
         this.closed = true;
         this.handlers.onError?.(wrapped);
+        this.handlers.onGiveUp?.(wrapped.message);
         this.failWaiters(wrapped);
         return;
       }
@@ -350,8 +391,11 @@ export class PlatformConnection {
     this.pendingPong = null;
   }
 
-  private failWaiters(error: Error): void {
-    for (const [, waiter] of this.pending) waiter.reject(error);
-    this.pending.clear();
+  private failWaiters(error: Error, kind = ""): void {
+    for (const [key, waiter] of [...this.pending]) {
+      if (!key.endsWith(kind)) continue;
+      this.pending.delete(key);
+      waiter.reject(error);
+    }
   }
 }

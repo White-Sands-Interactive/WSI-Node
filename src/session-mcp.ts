@@ -1,5 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { DoneAction } from "./memory.js";
+import type { DoneAction, DoneEntry } from "./memory.js";
 import { viewWithDone } from "./memory.js";
 import type { ReflectedPlayer } from "./reflect.js";
 import { WAIT_DESCRIPTION } from "./reflect.js";
@@ -20,7 +20,7 @@ function toolError(error: unknown) {
 
 export type SessionActionLog = {
   record(entry: DoneAction): void;
-  done(): DoneAction[];
+  done(): DoneEntry[];
 };
 
 /**

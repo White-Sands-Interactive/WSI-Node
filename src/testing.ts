@@ -6,5 +6,6 @@ export {
   type ModelClient,
   type ModelDecision,
   type ModelMessage,
+  type ScriptEntry,
   type ToolCallRequest,
 } from "./loop/model.js";
