@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `createTestPlatform`: a session can sit idle longer than 60 s between `turn()` calls. The session loop's `wait` no longer gets the MCP SDK's 60 s request timeout, which ended the loop and made every later `turn()` time out. Action tools keep the default timeout. Offline now matches the live platform, whose `wait` has no timeout.
+
 ## 1.3.0
 
 - `start()` takes `memory`, `maxActions`, `subgoals` and `ownInstructions`.

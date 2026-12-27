@@ -53,6 +53,13 @@ export type SessionLoopOptions = {
   onEvent?: (event: LoopEvent) => void;
 };
 
+/**
+ * Request timeout for the blocking `wait` tool. The MCP SDK always arms a
+ * timer, and Node clamps delays above 2^31-1 ms (or Infinity) to 1 ms, so the
+ * largest valid delay (~24.8 days) is how we say "no timeout".
+ */
+const WAIT_REQUEST_TIMEOUT_MS = 2 ** 31 - 1;
+
 type ToolPayload = { isError: boolean; text: string; json: unknown };
 
 function parseToolPayload(result: {
@@ -125,7 +132,10 @@ export class SessionLoop {
 
   private async callTool(name: string, args: Record<string, unknown>): Promise<ToolPayload> {
     if (!this.client) throw new Error("Client not connected");
-    const result = await this.client.callTool({ name, arguments: args });
+    // wait blocks until the game calls turn(), which can be any time later,
+    // so it must not get the MCP SDK's 60 s request timeout. Action tools keep it.
+    const options = name === "wait" ? { timeout: WAIT_REQUEST_TIMEOUT_MS } : undefined;
+    const result = await this.client.callTool({ name, arguments: args }, undefined, options);
     return parseToolPayload(result as {
       isError?: boolean;
       content: Array<{ type: string; text?: string }>;
