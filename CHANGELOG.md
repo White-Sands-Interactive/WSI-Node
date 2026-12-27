@@ -3,6 +3,12 @@
 ## Unreleased
 
 - `createTestPlatform`: a session can sit idle longer than 60 s between `turn()` calls. The session loop's `wait` no longer gets the MCP SDK's 60 s request timeout, which ended the loop and made every later `turn()` time out. Action tools keep the default timeout. Offline now matches the live platform, whose `wait` has no timeout.
+- When the platform ends a session on its own (`session_stopped` with an `error`), the turn in flight and every later `turn()` reject with the new `SessionEndedError` instead of timing out, and a `sessionEnded` event is emitted.
+- `World` starts a new session for a character whose session ended, or whose last 3 turns timed out (for platforms that do not send `session_stopped`). It emits a `restarted` event.
+- After a reconnect, a session the platform no longer has (it restarted, or the resume grace ran out) ends with `SessionEndedError` instead of looping on reconnects. A socket that was already replaced no longer starts another reconnect.
+- `World.pause()` stops turns and closes every character session. `resume()` opens new sessions and starts turns again.
+- `examples/town`: character ids come from `TOWN_CAST_IDS=Mia=<uuid>,...`. Looks and starting places are in `cast.json`. `DEMO=1` turns on the visitor cap, passcode, `/health`, and the usage log.
+- `usage.model` on a turn result names the model that answered, when the platform sends it.
 
 ## 1.3.0
 
