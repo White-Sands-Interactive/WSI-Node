@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.0
 
 - The model's subgoals reach the game: a `subgoal` event, and `handle.subgoals()` for the active ones. The event was dropped before.
 - `handle.isBusy()` tells whether a turn is being played. `agents.interrupt()` closes the platform socket without reconnecting, which frees a `start()` that is waiting.
