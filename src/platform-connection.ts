@@ -238,6 +238,9 @@ export class PlatformConnection {
           this.failWaiters(new Error("platform connection closed"));
           return;
         }
+        this.failWaiters(new Error("platform connection closed"), ":resume");
+        // A failed attempt to reconnect is not another disconnect.
+        if (this.reconnecting) return;
         this.handlers.onDisconnect?.();
         this.scheduleReconnect();
       });
@@ -298,8 +301,10 @@ export class PlatformConnection {
   }
 
   private async reconnect(): Promise<void> {
+    let ws: WebSocket | null = null;
     try {
       await this.openSocket();
+      ws = this.ws;
       this.everConnected = true;
       this.reconnectAttempt = 0;
       this.reconnecting = false;
@@ -325,6 +330,8 @@ export class PlatformConnection {
       }
       this.handlers.onReconnect?.();
     } catch (error) {
+      // This attempt's socket dropped after hello, so its close handler already scheduled the next one.
+      if (ws && this.ws !== ws) return;
       this.reconnecting = false;
       const wrapped = error instanceof Error ? error : new Error(String(error));
       // A refused login closes the connection too, so look for it before treating closed as "the game closed us".
@@ -384,8 +391,11 @@ export class PlatformConnection {
     this.pendingPong = null;
   }
 
-  private failWaiters(error: Error): void {
-    for (const [, waiter] of this.pending) waiter.reject(error);
-    this.pending.clear();
+  private failWaiters(error: Error, kind = ""): void {
+    for (const [key, waiter] of [...this.pending]) {
+      if (!key.endsWith(kind)) continue;
+      this.pending.delete(key);
+      waiter.reject(error);
+    }
   }
 }

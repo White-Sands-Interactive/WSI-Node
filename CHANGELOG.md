@@ -6,6 +6,7 @@
 - `handle.isBusy()` tells whether a turn is being played. `agents.interrupt()` closes the platform socket without reconnecting, which frees a `start()` that is waiting.
 - A `connectionLost` event is emitted when the SDK stops trying to reconnect. Every session on the connection has then ended, and `turn()` throws `ConnectionLostError` at once.
 - A login the platform refuses during a reconnect now ends the connection. Turns waiting on it used to wait out their timeout.
+- A socket that drops while a session is resuming no longer leaves a wait behind that closes the next, healthy socket 15 seconds later. `disconnected` is emitted once per drop.
 - `stop()` and `close()` return at once when the connection is down, instead of waiting 15 seconds for each session.
 - `maxActions` outside 1 to 4 is an error, raised before connecting.
 - `done` keeps the newest 50 actions and folds older ones into one first entry, `{ "summary": { "move": 12 }, "lastError": "..." }`. A session's rows are deleted when it ends.

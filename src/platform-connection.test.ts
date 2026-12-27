@@ -16,6 +16,8 @@ type FakePlatform = {
   refuse: (error: HelloError) => void;
   /** Leave start_session unanswered. */
   hold: boolean;
+  /** Drop this many sockets when they ask to resume. */
+  dropResumes: number;
   close: () => Promise<void>;
 };
 
@@ -49,6 +51,11 @@ async function fakePlatform(
           else reply({ type: "session_started", sessionId: envelope.sessionId });
           return;
         case "resume_session":
+          if (platform.dropResumes > 0) {
+            platform.dropResumes -= 1;
+            ws.terminate();
+            return;
+          }
           if (forgetsSessions) reply({ type: "resume_err", sessionId: envelope.sessionId, message: "Session cannot be resumed" });
           else reply({ type: "session_resumed", sessionId: envelope.sessionId });
           return;
@@ -67,6 +74,7 @@ async function fakePlatform(
   const { port } = wss.address() as AddressInfo;
   const platform: FakePlatform = {
     hold: false,
+    dropResumes: 0,
     url: `ws://127.0.0.1:${port}`,
     received,
     sockets,
@@ -313,6 +321,39 @@ describe("platform connection", () => {
     const asked = await agents.start(new Pawn(), { playerId: ADA });
     await asked.stop();
     expect(events.filter((event) => event.type === "sessionEnded")).toHaveLength(1);
+    await agents.close();
+  });
+
+  it("a socket that drops during a resume is replaced once", async () => {
+    platform = await fakePlatform();
+    const events: string[] = [];
+    const agents = new AgentServer({ platformKey: "pk_test", platformUrl: platform.url, onEvent: (event) => events.push(event.type) });
+    const agent = await agents.start(new Pawn(), { playerId: ADA });
+    platform.dropResumes = 1;
+    platform.sockets[0]!.terminate();
+    await waitFor(() => events.includes("reconnected"));
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    expect(platform.sockets).toHaveLength(3);
+    expect(events).toEqual(["disconnected", "disconnected", "reconnected"]);
+
+    const turn = agent.turn({ timeoutMs: 5_000 });
+    platform.send({ type: "turn_result", sessionId: agent.sessionId, ok: true, action: "move" });
+    await expect(turn).resolves.toMatchObject({ action: "move" });
+    await agents.close();
+  });
+
+  it("a resume wait ends with its socket, so it cannot close a later one", async () => {
+    platform = await fakePlatform();
+    const events: string[] = [];
+    const agents = new AgentServer({ platformKey: "pk_test", platformUrl: platform.url, onEvent: (event) => events.push(event.type) });
+    const agent = await agents.start(new Pawn(), { playerId: ADA });
+    platform.dropResumes = 1;
+    platform.sockets[0]!.terminate();
+    await waitFor(() => events.filter((type) => type === "disconnected").length === 2);
+    await agent.stop();
+    await waitFor(() => events.includes("reconnected"));
+    const { connection } = agents as unknown as { connection: { pending: Map<string, unknown> } };
+    expect([...connection.pending.keys()]).toEqual([]);
     await agents.close();
   });
 
