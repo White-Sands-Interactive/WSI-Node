@@ -351,7 +351,7 @@ Releases are recorded in [CHANGELOG.md](CHANGELOG.md).
 
 ## World
 
-`World` builds a living world on top of the agent player, so a game does not write a view or actions per character. The game provides the engine: places, things with activities, and a body per character (`getPosition`, `moveTo`, `stop`, `say`). `World` serves each character's tools over MCP (`say`, `go_to`, `approach`, `use`, `give`, `emote`, `idle`), carries speech between characters and players, and decides when a character needs a turn. Who each character is comes from its role and story on the platform.
+`World` builds a living world on top of the agent player, so a game does not write a view or actions per character. The game provides the engine: places, things with activities, and a body per character (`getPosition`, `moveTo`, `stop`, `say`). `World` serves each character's tools over MCP (`say`, `go_to`, `approach`, `use`, `join`, `follow`, `invite`, `give`, `emote`, `idle`), carries speech between characters and players, and decides when a character needs a turn. Who each character is comes from its role and story on the platform.
 
 ```ts
 import { AgentServer, World } from "@whitesands/agent-player";
@@ -370,7 +370,18 @@ world.start();
 world.say("Alex", "Hi Mia!");
 ```
 
-`pause()` stops turns and closes each character's session. `resume()` opens a new session for each character and starts turns again. Use them when a game should not spend model calls while nobody is playing.
+An activity with `shared: true` can be done by several people at once. Tell the world what a player is doing with `personActivity`, and a character doing the same activity is told they are doing it together:
+
+```ts
+world.personActivity("Alex", "boombox", "dance"); // started
+world.personActivity("Alex", null); // stopped
+```
+
+Characters can `join` a player, `invite` one, or `follow` someone. The `together`, `invite` and `follow` events report it. `addCharacter` takes `actions` for things only your game has: `{ name, description, args, run(character, args) }`.
+
+A failed turn is tried again after `retrySeconds`, then more slowly. A character whose session ended gets a new one before its next turn, and a `restarted` event is emitted. When the connection is lost for good, `World` stops giving turns.
+
+No character takes a turn while no player is in the world. Set `pauseWhenEmpty: false` to let them carry on alone. `pause()` also closes each character's session, and `resume()` opens new ones:
 
 ```ts
 await world.pause();

@@ -8,17 +8,18 @@
  * or an action per character. Who a character is comes from its story in the
  * White Sands web app.
  *
- * This is the TypeScript port of WSI.World in the Luau SDK. It uses no engine
- * API: a body is any object with getPosition, moveTo, stop and say.
+ * World behaves the same in all five SDKs: the guide text, the action names,
+ * the view, the events and the defaults match. It uses no engine API: a body is
+ * any object with getPosition, moveTo, stop and say.
  */
-import { z } from "zod";
+import { z, type ZodRawShape } from "zod";
 import type { AgentServer } from "./agent-server.js";
-import { SessionEndedError, TurnTimeoutError } from "./errors.js";
+import { ConnectionLostError, SessionEndedError, TurnTimeoutError } from "./errors.js";
+import { bindDynamic } from "./reflect.js";
+import type { AgentHandle, TurnResult } from "./types.js";
 
 /** Turns in a row that may time out before the character gets a new session. */
 const RESTART_AFTER_TIMEOUTS = 3;
-import type { AgentMetadata } from "./reflect.js";
-import type { AgentHandle, TurnResult } from "./types.js";
 
 export type Position = { x: number; y: number; z?: number };
 
@@ -29,7 +30,10 @@ export type Body = {
   stop(): void;
   /** Show a spoken line. May return the text as shown, when the game filters it. */
   say(text: string, towards?: Position): string | void;
-  emote?(name: string): void;
+  /** Take a few steps towards a position without waiting. follow uses it to keep up smoothly. */
+  walkToward?(goal: Position): void;
+  /** seconds is set when an activity plays the emote for its whole length. */
+  emote?(name: string, seconds?: number): void;
   face?(position: Position): void;
   setStatus?(status: string | null): void;
   emotes?: string[];
@@ -49,6 +53,21 @@ export type Activity = {
   needs?: string;
   /** Emote played while it runs. */
   emote?: string;
+  /** Called when it finishes. */
+  done?: (character: Character, thing: Thing) => void;
+  /**
+   * Several people can do it at the same time, and doing it at the same time
+   * as someone else is noticed as doing it together. Default false: one user at a time.
+   */
+  shared?: boolean;
+};
+
+/** An action only this game has. One with the name of a standard action replaces it. */
+export type CharacterAction = {
+  name: string;
+  description: string;
+  args?: ZodRawShape;
+  run: (character: Character, args: Record<string, unknown>) => unknown;
 };
 
 export type WorldOptions = {
@@ -67,7 +86,7 @@ export type WorldOptions = {
   /** Idle turns are this many times rarer when no human is within activeRadius. Defaults 3 and 120. */
   farSlowdown?: number;
   activeRadius?: number;
-  /** A character no human can see waits this long before a turn for something it did itself. Default 20. */
+  /** A character with no human within activeRadius waits this long before a turn for something it did itself. Default 20. 0 turns it off. */
   farDelay?: number;
   /** A human who comes this close is noticed. Default 12. 0 turns it off. */
   greetDistance?: number;
@@ -82,6 +101,15 @@ export type WorldOptions = {
   chatPause?: number;
   /** Keep memory and relationships on the platform. Default true. */
   memory?: boolean;
+  /** No turns at all while no human is in the world, so an empty world spends nothing. Default true. */
+  pauseWhenEmpty?: boolean;
+  /**
+   * After a failed turn, wait this long before the next try. Each further failure
+   * in a row waits three times longer, up to idleSeconds. Default 3.
+   */
+  retrySeconds?: number;
+  /** How long follow keeps walking with someone. Default 120. */
+  followSeconds?: number;
   /** Receives warnings. */
   warn?: (message: string) => void;
 };
@@ -96,18 +124,21 @@ export type WorldEvent =
   | { type: "give"; from: string; to: string; item: string }
   | { type: "emote"; character: string; emote: string }
   | { type: "turn"; character: string; ok: boolean; result?: TurnResult; error?: string }
-  /** The character's session died and a new one was started. */
+  /** A character and a player do a shared activity at the same time. */
+  | { type: "together"; character: string; person: string; thing: string; activity: string }
+  /** A character invites a player to do something with it. */
+  | { type: "invite"; from: string; to: string; thing: string; activity: string; place?: string; text: string }
+  /** A character started or stopped walking with someone. */
+  | { type: "follow"; character: string; person: string; on: boolean }
+  /** The character's session ended and a new one was started. */
   | { type: "restarted"; character: string };
 
 type Place = { name: string; description: string; position: Position; radius: number };
-type Thing = { id: string; name: string; place?: string; position: Position; activities: Record<string, Activity>; usedBy: string | null };
-type Person = { name: string; getPosition: () => Position | null; carrying: string[] };
+export type Thing = { id: string; name: string; place?: string; position: Position; activities: Record<string, Activity>; usedBy: string | null };
+type Person = { name: string; getPosition: () => Position | null; carrying: string[]; doing: { thing: Thing; activity: string } | null };
 type NoticeOptions = { about?: string; turn?: boolean; urgent?: boolean };
 
 const DEFAULT_EMOTES = ["wave", "laugh", "cheer", "dance", "point", "shrug"];
-
-/** How to open a fresh platform session for a character. Private to this module. */
-const sessionRestarts = new WeakMap<Character, () => Promise<void>>();
 
 function distance(a: Position, b: Position): number {
   return Math.hypot(a.x - b.x, a.y - b.y, (a.z ?? 0) - (b.z ?? 0));
@@ -120,67 +151,80 @@ function clip(text: string, limit: number): string {
 const now = () => performance.now() / 1000;
 const sleep = (seconds: number) => new Promise<void>((resolve) => setTimeout(resolve, seconds * 1000));
 
-/** The tools one character serves to the platform. Method names are the tool names. */
-class CharacterTools {
-  static agent: AgentMetadata = {
-    actions: {
-      say: {
-        description: "Say one or two short sentences out loud. Set to when you are talking to one person.",
-        args: {
-          text: z.string().describe("What you say, in your own voice."),
-          to: z.string().describe("Name of the person you are talking to. Empty to talk to everyone near you."),
-        },
-      },
-      go_to: {
-        description: "Walk to a place. You are told when you arrive.",
-        args: { place: z.string().describe("One of the places you know.") },
-      },
-      approach: {
-        description: "Walk up to someone you can see, to talk or do something together.",
-        args: { person: z.string() },
-      },
-      use: {
-        description: "Do an activity with a thing listed in things_here. You walk to it first. You are told when you finish.",
-        args: { thing: z.string(), activity: z.string() },
-      },
-      give: {
-        description: "Give something you are carrying to someone next to you.",
-        args: { item: z.string(), to: z.string() },
-      },
-      emote: {
-        description: "Show a feeling with your body.",
-        args: { emote: z.string().describe("wave, laugh, cheer, dance, point or shrug.") },
-      },
-      idle: { description: "Do nothing new for now and carry on as you are." },
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** The point `gap` away from `to`, on the side `from` is on. */
+function nextTo(to: Position, from: Position, gap: number): Position {
+  const d = distance(to, from);
+  if (d <= 0.1) return to;
+  const at = (a: number, b: number) => a + ((b - a) / d) * gap;
+  return { x: at(to.x, from.x), y: at(to.y, from.y), ...(to.z === undefined ? {} : { z: at(to.z, from.z ?? 0) }) };
+}
+
+function activityText(thing: Thing, activity: string): string {
+  return thing.activities[activity]?.status ?? activity.replaceAll("_", " ");
+}
+
+function oneOf(names: string[]): z.ZodTypeAny {
+  return names.length > 0 ? z.enum(names as [string, ...string[]]) : z.string();
+}
+
+/** The player object one character serves to the platform. */
+function characterTools(character: Character, custom: CharacterAction[]): object {
+  const player = {};
+  const add = (name: string, description: string, args: ZodRawShape, run: (args: Record<string, string>) => unknown) =>
+    bindDynamic(player, name, description, args, (given) => run(given as Record<string, string>));
+  const person = z.string();
+  add("see", "Read what this character sees right now.", {}, () => character.view());
+  add(
+    "say",
+    "Say one or two short sentences out loud. Set to when you are talking to one person.",
+    {
+      text: z.string().describe("What you say, in your own voice."),
+      to: z.string().describe("Name of the person you are talking to. Empty to talk to everyone near you."),
     },
-  };
-
-  constructor(private readonly character: Character) {}
-
-  see() {
-    return this.character.view();
+    ({ text, to }) => character.doSay(text!, to!),
+  );
+  add("go_to", "Walk to a place. You are told when you arrive.", { place: oneOf([...character.world.places.keys()]) }, ({ place }) =>
+    character.doGoTo(place!),
+  );
+  add("approach", "Walk up to someone you can see, to talk or do something together.", { person }, (args) => character.doApproach(args.person!));
+  add(
+    "use",
+    "Do an activity with a thing listed in things_here. You walk to it first. You are told when you finish.",
+    { thing: z.string(), activity: z.string() },
+    ({ thing, activity }) => character.doUse(thing!, activity!),
+  );
+  add(
+    "join",
+    "Join a player in the shared activity they are doing right now (see what they are doing in people_nearby).",
+    { person },
+    (args) => character.doJoin(args.person!),
+  );
+  add(
+    "follow",
+    "Walk along with someone wherever they go, for a while. Use it when someone asks you to come with them. Any other movement stops it.",
+    { person },
+    (args) => character.doFollow(args.person!),
+  );
+  add(
+    "invite",
+    "Invite a player to do a shared activity with you. You go and start it at once; they can join you there.",
+    { person, thing: z.string(), activity: z.string() },
+    (args) => character.doInvite(args.person!, args.thing!, args.activity!),
+  );
+  add(
+    "give",
+    "Give something you are carrying to someone. If they are not next to you, you walk over first.",
+    { item: z.string(), to: z.string() },
+    ({ item, to }) => character.doGive(item!, to!),
+  );
+  add("emote", "Show a feeling with your body.", { emote: oneOf(character.body.emotes ?? DEFAULT_EMOTES) }, ({ emote }) => character.doEmote(emote!));
+  add("idle", "Do nothing new for now and carry on as you are.", {}, () => ({ ok: true }));
+  for (const action of custom) {
+    bindDynamic(player, action.name, action.description, action.args, (args) => action.run(character, args));
   }
-  say(text: string, to: string) {
-    return this.character.doSay(text, to);
-  }
-  go_to(place: string) {
-    return this.character.doGoTo(place);
-  }
-  approach(person: string) {
-    return this.character.doApproach(person);
-  }
-  use(thing: string, activity: string) {
-    return this.character.doUse(thing, activity);
-  }
-  give(item: string, to: string) {
-    return this.character.doGive(item, to);
-  }
-  emote(emote: string) {
-    return this.character.doEmote(emote);
-  }
-  idle() {
-    return { ok: true };
-  }
+  return player;
 }
 
 export class Character {
@@ -196,9 +240,14 @@ export class Character {
   /** @internal */ busy = false;
   /** @internal */ greeted = new Map<string, number>();
   /** @internal */ needWarned = new Set<string>();
-  /** @internal Turns in a row that timed out. */ timeouts = 0;
+  /** @internal Turns in a row that failed, and that timed out. */ failures = 0;
+  /** @internal */ timeouts = 0;
+  /** @internal The session is gone. The next turn opens a new one first. */ needsSession = false;
+  /** @internal */ open: () => Promise<void> = async () => undefined;
+  /** @internal What it is doing, or walking to. */ doing: { thing: Thing; activity: string; started: boolean } | null = null;
+  /** @internal Players it has been told it is doing this with. */ together = new Set<string>();
   private task = 0;
-  private using: Thing | null = null;
+  private following: string | null = null;
   private chat = { count: 0, resetAt: 0 };
 
   constructor(
@@ -221,7 +270,7 @@ export class Character {
 
   setStatus(status: string | null): void {
     this.status = status;
-    this.body.setStatus?.(status);
+    this.useBody((body) => body.setStatus?.(status));
     this.world.emit({ type: "status", character: this.name, status });
   }
 
@@ -241,6 +290,15 @@ export class Character {
       const world = this.world;
       const far = world.farDelay > 0 && !world.humanNear(this.position(), world.activeRadius);
       this.wakeIn(far ? world.farDelay : 2.5);
+    }
+  }
+
+  // A game's body may throw. That must not leave the character stuck halfway through an activity.
+  private useBody(call: (body: Body) => void): void {
+    try {
+      call(this.body);
+    } catch (error) {
+      this.world.warn(`${this.name}: body failed: ${errorText(error)}`);
     }
   }
 
@@ -293,7 +351,9 @@ export class Character {
     for (const other of world.characters.values()) {
       if (other !== this) add(other.name, "resident", other.position(), other.status);
     }
-    for (const person of world.people.values()) add(person.name, "player", person.getPosition(), null);
+    for (const person of world.people.values()) {
+      add(person.name, "player", person.getPosition(), person.doing ? `${activityText(person.doing.thing, person.doing.activity)} at the ${person.doing.thing.name}` : null);
+    }
     nearby.sort((a, b) => (a.steps_away as number) - (b.steps_away as number));
 
     const things: Record<string, unknown>[] = [];
@@ -301,7 +361,7 @@ export class Character {
       if (things.length >= 12) break;
       if (!((place && thing.place === place) || distance(thing.position, here) <= 30)) continue;
       const activities = Object.entries(thing.activities)
-        .map(([name, activity]) => `${name}: ${activity.description}${activity.needs ? ` (needs ${activity.needs})` : ""}`)
+        .map(([name, activity]) => `${name}: ${activity.description}${activity.needs ? ` (needs ${activity.needs})` : ""}${activity.shared ? " (shared)" : ""}`)
         .sort();
       things.push({
         thing: thing.id,
@@ -328,20 +388,54 @@ export class Character {
   // Stop whatever the body is doing so a new movement can start.
   private interrupt(): number {
     this.task += 1;
-    if (this.using) {
-      this.using.usedBy = null;
-      this.using = null;
-    }
+    this.endDoing();
+    this.endFollowing();
     this.body.stop();
     return this.task;
   }
 
+  private endDoing(): void {
+    if (this.doing?.thing.usedBy === this.name) this.doing.thing.usedBy = null;
+    this.doing = null;
+    this.together.clear();
+  }
+
+  private endFollowing(): void {
+    if (!this.following) return;
+    const person = this.following;
+    this.following = null;
+    this.world.emit({ type: "follow", character: this.name, person, on: false });
+  }
+
+  private async move(goal: Position): Promise<boolean> {
+    try {
+      return await this.body.moveTo(goal);
+    } catch (error) {
+      this.world.warn(`${this.name}: body failed: ${errorText(error)}`);
+      return false;
+    }
+  }
+
   private async walk(token: number, goal: Position, status: string): Promise<boolean> {
     this.setStatus(status);
-    const reached = await this.body.moveTo(goal);
+    const reached = await this.move(goal);
     if (this.task !== token) return false;
     this.setStatus(null);
     return reached;
+  }
+
+  /** Someone this character can see, and where they are. Throws a reason the model can read. */
+  private find(person: string): { name: string; at: Position } {
+    const name = this.world.resolve(person);
+    const at = name ? this.world.positionOf(name) : null;
+    if (!name || !at || name === this.name) throw new Error(`you cannot see anyone called ${person}`);
+    if (distance(at, this.position()) > this.world.sight) throw new Error(`${name} is too far away to see`);
+    return { name, at };
+  }
+
+  // Start walking over to someone.
+  private walkOver(at: Position, status: string): Promise<boolean> {
+    return this.walk(this.interrupt(), nextTo(at, this.position(), 4), status);
   }
 
   /** @internal */
@@ -360,7 +454,7 @@ export class Character {
   /** @internal */
   doGoTo(placeName: string) {
     const place = this.world.places.get(placeName);
-    if (!place) throw new Error(`no such place: ${placeName}. Places: ${[...this.world.places.keys()].join(", ")}`);
+    if (!place) throw new Error(`no such place: ${placeName}`);
     if (this.place() === placeName && !this.status) throw new Error(`you are already at ${placeName}`);
     const token = this.interrupt();
     void this.walk(token, place.position, `walking to ${placeName}`).then((reached) => {
@@ -372,83 +466,194 @@ export class Character {
 
   /** @internal */
   doApproach(person: string) {
-    const world = this.world;
-    const name = world.resolve(person);
-    const at = name ? world.positionOf(name) : null;
-    if (!name || !at || name === this.name) throw new Error(`you cannot see anyone called ${person}`);
-    const gap = distance(at, this.position());
-    if (gap > world.sight) throw new Error(`${name} is too far away to see`);
-    if (gap <= 7) return { note: `You are already next to ${name}.` };
-    const token = this.interrupt();
-    const here = this.position();
-    const goal = { x: at.x + ((here.x - at.x) / gap) * 4, y: at.y + ((here.y - at.y) / gap) * 4 };
-    void this.walk(token, goal, `walking over to ${name}`).then((reached) => {
+    const { name, at } = this.find(person);
+    if (distance(at, this.position()) <= 7) return { note: `You are already next to ${name}.` };
+    void this.walkOver(at, `walking over to ${name}`).then((reached) => {
       if (reached) this.notice(`You walked up to ${name}.`, { turn: true });
     });
     return { walking_to: name };
   }
 
   /** @internal */
-  doUse(thingId: string, activityName: string) {
+  doUse(thingId: string, activityName: string): Record<string, unknown> {
     const thing = this.world.things.get(thingId);
     if (!thing) throw new Error(`there is no thing called ${thingId}`);
     const activity = thing.activities[activityName];
     if (!activity) {
       throw new Error(`${thingId} has no activity ${activityName}. It has: ${Object.keys(thing.activities).sort().join(", ")}`);
     }
-    if (thing.usedBy && thing.usedBy !== this.name) throw new Error(`${thing.usedBy} is using ${thingId} right now`);
+    if (!activity.shared && thing.usedBy && thing.usedBy !== this.name) throw new Error(`${thing.usedBy} is using ${thingId} right now`);
     if (activity.needs && !this.carrying.includes(activity.needs)) throw new Error(`you need ${activity.needs} to do that`);
     const token = this.interrupt();
     const seconds = activity.seconds ?? 5;
-    thing.usedBy = this.name;
-    this.using = thing;
-    void (async () => {
-      if (distance(thing.position, this.position()) > 6 && !(await this.walk(token, thing.position, `walking to ${thing.name}`))) {
-        if (this.task === token) {
-          thing.usedBy = null;
-          this.using = null;
-          this.notice(`You could not reach ${thingId}.`, { turn: true });
-        }
-        return;
-      }
-      this.body.face?.(thing.position);
-      this.setStatus(activity.status ?? activityName.replaceAll("_", " "));
-      if (activity.emote) this.body.emote?.(activity.emote);
-      await sleep(seconds);
-      if (this.task !== token) return;
-      thing.usedBy = null;
-      this.using = null;
-      this.setStatus(null);
-      const outcome: string[] = [];
-      if (activity.needs) {
-        const index = this.carrying.indexOf(activity.needs);
-        if (index >= 0) this.carrying.splice(index, 1);
-      }
-      for (const [need, change] of Object.entries(activity.effects ?? {})) {
-        const current = this.needs[need];
-        if (current === undefined) continue;
-        this.needs[need] = Math.min(100, Math.max(0, current + change));
-        outcome.push(`${need} is now ${Math.floor(this.needs[need])}`);
-      }
-      if (activity.gives) {
-        this.carrying.push(activity.gives);
-        outcome.push(`you now carry ${activity.gives}`);
-      }
-      const summary = outcome.length > 0 ? ` (${outcome.join(", ")})` : "";
-      this.notice(`You finished: ${activityName.replaceAll("_", " ")} at ${thing.name}${summary}.`, { turn: true });
-    })();
+    if (!activity.shared) thing.usedBy = this.name;
+    this.doing = { thing, activity: activityName, started: false };
+    void this.perform(token, thing, activityName, activity, seconds);
     return { started: activityName, takes_seconds: seconds };
+  }
+
+  // Walk to a thing, do the activity, and tell the character how it went.
+  private async perform(token: number, thing: Thing, activityName: string, activity: Activity, seconds: number): Promise<void> {
+    const world = this.world;
+    if (distance(thing.position, this.position()) > 6 && !(await this.walk(token, thing.position, `walking to ${thing.name}`))) {
+      if (this.task === token) {
+        this.endDoing();
+        this.notice(`You could not reach ${thing.id}.`, { turn: true });
+      }
+      return;
+    }
+    this.useBody((body) => body.face?.(thing.position));
+    this.setStatus(activityText(thing, activityName));
+    const { emote } = activity;
+    if (emote) this.useBody((body) => body.emote?.(emote, seconds));
+    if (this.doing) this.doing.started = true;
+    world.checkTogether(thing);
+    await sleep(seconds);
+    if (this.task !== token) return;
+    const companions = [...world.people.values()]
+      .filter((person) => person.doing?.thing === thing && person.doing.activity === activityName)
+      .map((person) => person.name)
+      .sort();
+    this.endDoing();
+    this.setStatus(null);
+    const outcome: string[] = [];
+    if (activity.needs) {
+      const index = this.carrying.indexOf(activity.needs);
+      if (index >= 0) this.carrying.splice(index, 1);
+    }
+    for (const [need, change] of Object.entries(activity.effects ?? {})) {
+      const current = this.needs[need];
+      if (current === undefined) continue;
+      this.needs[need] = Math.min(100, Math.max(0, current + change));
+      outcome.push(`${need} is now ${Math.floor(this.needs[need])}`);
+    }
+    if (activity.gives) {
+      this.carrying.push(activity.gives);
+      outcome.push(`you now carry ${activity.gives}`);
+    }
+    try {
+      activity.done?.(this, thing);
+    } catch (error) {
+      world.warn(`${thing.id} ${activityName}: done failed: ${errorText(error)}`);
+    }
+    const together = activity.shared && companions.length > 0 ? `, together with ${companions.join(" and ")}` : "";
+    const summary = outcome.length > 0 ? ` (${outcome.join(", ")})` : "";
+    this.notice(`You finished: ${activityName.replaceAll("_", " ")} at ${thing.name}${together}${summary}.`, {
+      turn: true,
+      ...(companions[0] ? { about: companions[0] } : {}),
+    });
+  }
+
+  /** @internal */
+  doJoin(person: string) {
+    const name = this.world.resolve(person);
+    const other = name ? this.world.people.get(name) : undefined;
+    if (!other) throw new Error(`you cannot see anyone called ${person}`);
+    this.find(other.name);
+    if (!other.doing) throw new Error(`${other.name} is not doing anything you can join`);
+    const { thing, activity } = other.doing;
+    if (!thing.activities[activity]?.shared) throw new Error(`${other.name} is doing something only one person can do`);
+    return { ...this.doUse(thing.id, activity), with: other.name };
+  }
+
+  /** @internal */
+  doInvite(person: string, thingId: string, activityName: string) {
+    const world = this.world;
+    const name = world.resolve(person);
+    if (!name || !world.people.has(name)) throw new Error(`you cannot see a player called ${person}`);
+    const thing = world.things.get(thingId);
+    const activity = thing?.activities[activityName];
+    if (!thing || !activity) throw new Error(`there is no activity ${activityName} at ${thingId}`);
+    if (!activity.shared) throw new Error(`${activityName} is not something you can do together`);
+    const started = this.doUse(thingId, activityName);
+    world.emit({
+      type: "invite",
+      from: this.name,
+      to: name,
+      thing: thingId,
+      activity: activityName,
+      ...(thing.place ? { place: thing.place } : {}),
+      text: activityText(thing, activityName),
+    });
+    return { ...started, invited: name };
+  }
+
+  /** @internal */
+  doFollow(person: string) {
+    const { name, at } = this.find(person);
+    const token = this.interrupt();
+    this.following = name;
+    this.setStatus(`walking with ${name}`);
+    this.world.emit({ type: "follow", character: this.name, person: name, on: true });
+    void this.followAlong(token, name, this.world.placeAt(at));
+    return { following: name, for_seconds: this.world.followSeconds };
+  }
+
+  private async followAlong(token: number, name: string, lastPlace: string | null): Promise<void> {
+    const world = this.world;
+    const until = now() + world.followSeconds;
+    let settled: string | null = null;
+    let settledAt = 0;
+    let lost = false;
+    while (this.task === token && now() < until) {
+      const goal = world.positionOf(name);
+      if (!goal) break;
+      const here = this.position();
+      const gap = distance(goal, here);
+      if (gap > world.sight * 1.5) {
+        lost = true;
+        break;
+      }
+      if (gap > 7) {
+        const target = nextTo(goal, here, 4);
+        if (this.body.walkToward && gap < 40) {
+          this.useBody((body) => body.walkToward?.(target));
+          await sleep(0.4);
+        } else if (!(await this.move(target))) {
+          await sleep(0.4);
+        }
+      } else {
+        await sleep(0.4);
+      }
+      if (this.task !== token) return;
+      // Tell the follower once they have arrived somewhere together.
+      const place = world.placeAt(goal);
+      if (!place || place === lastPlace || gap > 12) continue;
+      if (settled !== place) {
+        settled = place;
+        settledAt = now();
+      } else if (now() - settledAt > 2) {
+        lastPlace = place;
+        this.notice(`You and ${name} arrived at ${place} together.`, { about: name, turn: true });
+      }
+    }
+    if (this.task !== token) return;
+    this.setStatus(null);
+    this.endFollowing();
+    this.notice(lost ? `You lost sight of ${name}.` : `You stopped walking with ${name}.`, { about: name, turn: true });
   }
 
   /** @internal */
   doGive(item: string, to: string) {
+    if (!this.carrying.includes(item)) throw new Error(`you are not carrying ${item}`);
+    const { name, at } = this.find(to);
+    if (distance(at, this.position()) <= 12) {
+      this.handOver(item, name);
+      return { gave: item, to: name };
+    }
+    void this.walkOver(at, `taking ${item} to ${name}`).then((reached) => {
+      if (!reached) return;
+      const text = this.handOver(item, name) ? `You walked over and gave ${item} to ${name}.` : `You walked over but could not give ${item} to ${name}.`;
+      this.notice(text, { about: name, turn: true });
+    });
+    return { walking_to: name, will_give: item };
+  }
+
+  private handOver(item: string, name: string): boolean {
     const world = this.world;
     const index = this.carrying.indexOf(item);
-    if (index < 0) throw new Error(`you are not carrying ${item}`);
-    const name = world.resolve(to);
-    const at = name ? world.positionOf(name) : null;
-    if (!name || !at) throw new Error(`you cannot see anyone called ${to}`);
-    if (distance(at, this.position()) > 12) throw new Error(`${name} is too far away. Use approach first.`);
+    const at = world.positionOf(name);
+    if (index < 0 || !at || distance(at, this.position()) > 12) return false;
     this.carrying.splice(index, 1);
     const other = world.characters.get(name);
     if (other) {
@@ -458,14 +663,14 @@ export class Character {
       world.people.get(name)?.carrying.push(item);
     }
     world.emit({ type: "give", from: this.name, to: name, item });
-    return { gave: item, to: name };
+    return true;
   }
 
   /** @internal */
   doEmote(name: string) {
     const emotes = this.body.emotes ?? DEFAULT_EMOTES;
     if (!emotes.includes(name)) throw new Error(`no such emote. Choose one of: ${emotes.join(", ")}`);
-    this.body.emote?.(name);
+    this.useBody((body) => body.emote?.(name));
     this.world.emit({ type: "emote", character: this.name, emote: name });
     return { did: name };
   }
@@ -487,6 +692,9 @@ export class World {
   readonly maxActions: number;
   readonly chatReplies: number;
   readonly chatPause: number;
+  readonly pauseWhenEmpty: boolean;
+  readonly retrySeconds: number;
+  readonly followSeconds: number;
   readonly places = new Map<string, Place>();
   readonly things = new Map<string, Thing>();
   readonly characters = new Map<string, Character>();
@@ -494,7 +702,7 @@ export class World {
   turnsUsed = 0;
   private readonly needDefs: Record<string, { perMinute: number; start?: number }>;
   private readonly memory: boolean;
-  private readonly warn: (message: string) => void;
+  /** @internal */ readonly warn: (message: string) => void;
   private readonly listeners = new Set<(event: WorldEvent) => void>();
   private timer: ReturnType<typeof setInterval> | null = null;
   /** True after pause(), until resume() opens the sessions again. */
@@ -519,6 +727,9 @@ export class World {
     this.maxActions = options.maxActions ?? 3;
     this.chatReplies = options.chatReplies ?? 2;
     this.chatPause = options.chatPause ?? 90;
+    this.pauseWhenEmpty = options.pauseWhenEmpty !== false;
+    this.retrySeconds = options.retrySeconds ?? 3;
+    this.followSeconds = options.followSeconds ?? 120;
     this.needDefs = options.needs ?? {};
     this.memory = options.memory !== false;
     this.warn = options.warn ?? (() => undefined);
@@ -560,11 +771,52 @@ export class World {
 
   /** Add a human player. getPosition returns null while they have no body. */
   addPerson(person: { name: string; getPosition: () => Position | null }): void {
-    this.people.set(person.name, { name: person.name, getPosition: person.getPosition, carrying: [] });
+    this.people.set(person.name, { name: person.name, getPosition: person.getPosition, carrying: [], doing: null });
   }
 
   removePerson(name: string): void {
+    this.personActivity(name, null);
     this.people.delete(name);
+  }
+
+  /**
+   * A human player started doing an activity of a thing, or stopped (null).
+   * Characters near them notice, and a character doing the same shared
+   * activity is told they are doing it together.
+   */
+  personActivity(name: string, thingId: string | null, activityName = ""): void {
+    const person = this.people.get(name);
+    if (!person) return;
+    const thing = thingId === null ? null : this.things.get(thingId);
+    if (thing === undefined) throw new Error(`there is no thing called ${thingId}`);
+    if (thing && !thing.activities[activityName]) throw new Error(`${thing.id} has no activity ${activityName}`);
+    if (person.doing && person.doing.thing === thing && person.doing.activity === activityName) return;
+    for (const character of this.characters.values()) character.together.delete(name);
+    person.doing = thing ? { thing, activity: activityName } : null;
+    if (!thing) return;
+    const at = person.getPosition();
+    for (const character of this.characters.values()) {
+      const same = character.doing?.thing === thing && character.doing.activity === activityName;
+      if (same || !at || distance(character.position(), at) > this.hearing) continue;
+      // A free character gets a turn, so it can join in. A busy one sees it in its next view.
+      character.notice(`${name} started ${activityText(thing, activityName)} at the ${thing.name}.`, { about: name, turn: !character.status });
+    }
+    this.checkTogether(thing);
+  }
+
+  /** @internal Tell characters who is doing the same shared activity with them. Each pair is told once per activity. */
+  checkTogether(thing: Thing): void {
+    for (const character of this.characters.values()) {
+      const { doing } = character;
+      if (!doing?.started || doing.thing !== thing || !thing.activities[doing.activity]?.shared) continue;
+      for (const person of this.people.values()) {
+        if (person.doing?.thing !== thing || person.doing.activity !== doing.activity || character.together.has(person.name)) continue;
+        character.together.add(person.name);
+        const text = activityText(thing, doing.activity);
+        character.notice(`You and ${person.name} are ${text} together at the ${thing.name}.`, { about: person.name, turn: true });
+        this.emit({ type: "together", character: character.name, person: person.name, thing: thing.id, activity: doing.activity });
+      }
+    }
   }
 
   placeAt(position: Position): string | null {
@@ -614,10 +866,14 @@ export class World {
       "- Each turn shows why you are acting now, who is near you, and what you can use where you are.",
       "- You can speak and then act in the same turn, for example say and then go_to. When you agree to do something, do it in that same turn: say yes, then go_to or use.",
       "- go_to, approach and use take time. You are told when they finish. Do not repeat them while they are under way.",
-      "- use walks you to the thing by itself. To give something to someone who is not next to you, call approach and stop there; give it on your next turn, once you have arrived.",
-      "- When someone speaks to you, answer them. When nothing needs doing, carry on with your day the way your story says, or call idle.",
+      "- use walks you to the thing by itself. give walks you over to the person by itself.",
+      "- Things marked shared can be done with other people at the same time. Doing them together is how friendships grow.",
+      "- To do something with someone: invite them (you go and start it, they can join you), join what they are already doing, or follow them to walk along with them.",
+      "- When you accept an invitation, say so, then do it in the same turn: use the thing they named, or follow them.",
+      "- When you like someone and you are both free, you may invite them to do something you enjoy. Do not invite the same person again if they did not come.",
       "- A chat between neighbours is a few lines, then you both get on with your day. Do not answer a goodbye or a line that needs no answer.",
       "- If someone does not answer you, leave them be and get on with your day. Do not keep talking to a person who stays silent.",
+      "- When someone speaks to you, answer them. When nothing needs doing, carry on with your day the way your story says, or call idle.",
       "- Do not repeat yourself. Check your recent events before you speak.",
       "- People you do not know are strangers. Treat people the way you feel about them.",
       "",
@@ -642,6 +898,8 @@ export class World {
     goal?: string;
     instructions?: string;
     carrying?: string[];
+    /** Actions only this game has, added to the standard ones. */
+    actions?: CharacterAction[];
   }): Promise<Character> {
     if (this.characters.has(def.name)) throw new Error(`character already exists: ${def.name}`);
     const character = new Character(this, def.name, def.body, def.home, def.carrying ?? []);
@@ -649,8 +907,9 @@ export class World {
       character.needs[need] = spec.start ?? 55 + Math.floor(Math.random() * 36);
     }
     const instructions = [this.guide(def.home), def.instructions].filter(Boolean).join("\n\n");
-    const start = async () => {
-      character.agent = await this.server.start(new CharacterTools(character), {
+    const tools = characterTools(character, def.actions ?? []);
+    character.open = async () => {
+      const agent = await this.server.start(tools, {
         name: def.name,
         playerId: def.id,
         instructions,
@@ -660,15 +919,17 @@ export class World {
         subgoals: false,
         ...(def.goal ? { goal: def.goal } : {}),
       });
+      character.agent = agent;
       this.listen(character);
     };
-    await start();
-    sessionRestarts.set(character, async () => {
-      const old = character.agent;
-      await old.stop().catch(() => undefined);
-      await start();
-    });
+    // The name is taken while the session opens.
     this.characters.set(def.name, character);
+    try {
+      await character.open();
+    } catch (error) {
+      this.characters.delete(def.name);
+      throw error;
+    }
     return character;
   }
 
@@ -781,57 +1042,93 @@ export class World {
   private runTurn(character: Character): void {
     character.wake = null;
     character.busy = true;
-    this.emit({ type: "thinking", character: character.name, on: true });
-    character.agent
-      .turn()
-      .then((result) => {
-        character.timeouts = 0;
-        character.tokens += result.usage.promptTokens + result.usage.completionTokens;
-        this.emit({ type: "turn", character: character.name, ok: true, result });
-        character.wakeIn(character.inbox.length > 0 ? 1 : this.idleDelay(character));
-      })
-      .catch((error: unknown) => {
-        const message = error instanceof Error ? error.message : String(error);
-        this.warn(`${character.name} turn failed: ${message}`);
-        this.emit({ type: "turn", character: character.name, ok: false, error: message });
-        character.timeouts = error instanceof TurnTimeoutError ? character.timeouts + 1 : 0;
-        // A session the platform ended, or one that keeps timing out (an
-        // older platform does not say when a session dies), is replaced.
-        if (error instanceof SessionEndedError || character.timeouts >= RESTART_AFTER_TIMEOUTS) {
-          return this.restartSession(character);
-        }
-        character.wakeIn(Math.max(20, this.idleSeconds));
-      })
-      .finally(() => {
-        character.busy = false;
-        character.turns += 1;
-        this.turnsUsed += 1;
-        this.emit({ type: "thinking", character: character.name, on: false });
-      });
+    void this.playTurn(character).finally(() => {
+      character.busy = false;
+    });
   }
 
-  private async restartSession(character: Character): Promise<void> {
-    const restart = sessionRestarts.get(character);
-    if (!restart || this.paused) return;
-    this.warn(`${character.name}: starting a new session`);
-    try {
-      await restart();
-      character.timeouts = 0;
+  private async playTurn(character: Character): Promise<void> {
+    if (character.needsSession) {
+      if (!(await this.reopen(character))) return;
       this.emit({ type: "restarted", character: character.name });
-      character.wakeIn(1);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      this.warn(`${character.name}: new session failed: ${message}`);
-      // Try again after the next failed turn.
-      character.wakeIn(Math.max(20, this.idleSeconds));
     }
+    this.emit({ type: "thinking", character: character.name, on: true });
+    let result: TurnResult | undefined;
+    let failure: unknown;
+    try {
+      result = await character.agent.turn();
+    } catch (error) {
+      failure = error;
+    }
+    character.turns += 1;
+    this.turnsUsed += 1;
+    this.emit({ type: "thinking", character: character.name, on: false });
+    if (result) {
+      character.failures = 0;
+      character.timeouts = 0;
+      character.tokens += result.usage.promptTokens + result.usage.completionTokens;
+      this.emit({ type: "turn", character: character.name, ok: true, result });
+      character.wakeIn(character.inbox.length > 0 ? 1 : this.idleDelay(character));
+      return;
+    }
+    // pause() closed the session under this turn.
+    if (this.paused) return;
+    const message = errorText(failure);
+    this.emit({ type: "turn", character: character.name, ok: false, error: message });
+    if (failure instanceof ConnectionLostError) {
+      this.warn(`stopped giving turns: ${message}`);
+      this.stop();
+      return;
+    }
+    character.timeouts = failure instanceof TurnTimeoutError ? character.timeouts + 1 : 0;
+    // A session the platform ended, or one that keeps timing out (an older
+    // platform does not say when a session ends), is replaced.
+    if (failure instanceof SessionEndedError || character.timeouts >= RESTART_AFTER_TIMEOUTS) {
+      this.warn(`${character.name}: starting a new session: ${message}`);
+      character.needsSession = true;
+      character.wakeIn(1);
+      return;
+    }
+    this.backOff(character, `turn failed: ${message}`);
+  }
+
+  // Most failures are a vendor hiccup, so retry soon, and wait longer when they repeat.
+  private backOff(character: Character, message: string): void {
+    character.failures += 1;
+    const wait = Math.min(this.retrySeconds * 3 ** (character.failures - 1), Math.max(this.idleSeconds, this.retrySeconds));
+    this.warn(`${character.name} ${message} (${character.failures} in a row), retrying in ${wait.toFixed(1)}s`);
+    character.wakeIn(wait);
+  }
+
+  /** Open a new session for a character. When that fails, its next turn tries again. */
+  private async reopen(character: Character): Promise<boolean> {
+    if (this.paused) return false;
+    try {
+      await character.agent.stop().catch(() => undefined);
+      await character.open();
+    } catch (error) {
+      this.backOff(character, `new session failed: ${errorText(error)}`);
+      return false;
+    }
+    // pause() came while the session was opening.
+    if (this.paused) {
+      await character.agent.stop().catch(() => undefined);
+      return false;
+    }
+    character.needsSession = false;
+    character.failures = 0;
+    character.timeouts = 0;
+    return true;
   }
 
   private tick(): void {
     const at = now();
     const dt = at - this.lastTick;
     this.lastTick = at;
+    // An empty world spends nothing: no needs falling, no turns.
+    if (this.pauseWhenEmpty && this.people.size === 0) return;
     for (const character of this.characters.values()) {
+      if (!character.agent) continue;
       // Needs fall over time. A need that gets low is worth a turn.
       for (const [need, spec] of Object.entries(this.needDefs)) {
         const value = Math.max(0, (character.needs[need] ?? 0) - (spec.perMinute * dt) / 60);
@@ -858,7 +1155,7 @@ export class World {
       }
       // A character that is walking or busy gets no idle turns, only turns
       // for things that happened.
-      if (character.wake !== null && at >= character.wake && !character.busy) {
+      if (character.wake !== null && at >= character.wake && !character.busy && (character.needsSession || !character.agent.isBusy())) {
         if (character.status && character.inbox.length === 0) {
           character.wake = at + 5;
         } else if (this.spend()) {
@@ -898,30 +1195,27 @@ export class World {
     if (this.paused) return;
     this.paused = true;
     await Promise.all(
-      [...this.characters.values()].map((character) => character.agent.stop().catch(() => undefined)),
+      [...this.characters.values()].map(async (character) => {
+        character.needsSession = true;
+        await character.agent?.stop().catch(() => undefined);
+      }),
     );
   }
 
-  /**
-   * Open a session for every character and start giving turns.
-   * Characters added while the world is running already have a session, so
-   * resume() only restarts sessions that pause() closed.
-   */
+  /** Start giving turns again. After pause(), each character first gets a new session. */
   async resume(): Promise<void> {
     if (this.paused) {
+      this.paused = false;
       await Promise.all(
         [...this.characters.values()].map(async (character) => {
-          const restart = sessionRestarts.get(character);
-          if (!restart) return;
-          try {
-            await restart();
-          } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            this.warn(`${character.name}: new session failed: ${message}`);
-          }
+          if (!character.needsSession || character.busy) return;
+          character.busy = true;
+          await this.reopen(character).finally(() => {
+            character.busy = false;
+          });
         }),
       );
-      this.paused = false;
+      if (this.paused) return;
     }
     this.start();
   }
