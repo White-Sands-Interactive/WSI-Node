@@ -57,6 +57,13 @@ export type StepRecord = {
   error?: string;
 };
 
+/** One active subgoal the model set for this session. `progress` holds its newest notes, oldest first. */
+export type Subgoal = {
+  id: string;
+  objective: string;
+  progress: string[];
+};
+
 /** How a character feels about one person. affinity runs from -100 to 100. */
 export type Relationship = {
   about: string;

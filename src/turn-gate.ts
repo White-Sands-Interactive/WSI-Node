@@ -22,6 +22,11 @@ export class TurnGate {
   private turnPromise: Promise<TurnOutcome> | null = null;
   private released = false;
 
+  /** True while a turn is being played. */
+  get busy(): boolean {
+    return this.turnPromise !== null;
+  }
+
   /** Called by the wait tool. Blocks until turn() releases this session. */
   async waitForTurn(): Promise<void> {
     if (this.released) {

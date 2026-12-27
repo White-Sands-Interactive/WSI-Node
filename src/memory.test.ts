@@ -19,15 +19,29 @@ describe("SessionMemory", () => {
     memory.close();
   });
 
-  it("keeps the most recent actions on the view", () => {
+  it("folds actions past the newest 50 into one summary", () => {
     const memory = new SessionMemory(join(mkdtempSync(join(tmpdir(), "wsi-memory-")), "memory.sqlite"));
-    for (let i = 0; i < 55; i += 1) {
-      memory.record("ada", "Ada", { action: "move", args: { dx: i }, ok: true });
+    for (let i = 0; i < 50; i += 1) {
+      memory.record("ada", "Ada", { action: i === 1 ? "chop" : "move", args: { dx: i }, ok: i !== 1, ...(i === 1 ? { error: "no axe" } : {}) });
     }
+    expect(memory.done("ada")).toHaveLength(50);
+    for (let i = 50; i < 55; i += 1) memory.record("ada", "Ada", { action: "move", args: { dx: i }, ok: true });
+
     const done = memory.done("ada");
-    expect(done).toHaveLength(50);
-    expect(done[0]?.args).toEqual({ dx: 5 });
-    expect(done[49]?.args).toEqual({ dx: 54 });
+    expect(done).toHaveLength(51);
+    expect(done[0]).toEqual({ summary: { move: 4, chop: 1 }, lastError: "no axe" });
+    expect(done[1]).toMatchObject({ args: { dx: 5 } });
+    expect(done[50]).toMatchObject({ args: { dx: 54 } });
+    memory.close();
+  });
+
+  it("forgets one session and keeps the others", () => {
+    const memory = new SessionMemory(join(mkdtempSync(join(tmpdir(), "wsi-memory-")), "memory.sqlite"));
+    for (let i = 0; i < 60; i += 1) memory.record("ada", "Ada", { action: "move", args: {}, ok: true });
+    memory.record("bea", "Bea", { action: "move", args: {}, ok: true });
+    memory.forget("ada");
+    expect(memory.done("ada")).toEqual([]);
+    expect(memory.done("bea")).toHaveLength(1);
     memory.close();
   });
 

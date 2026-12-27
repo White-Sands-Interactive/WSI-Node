@@ -13,6 +13,7 @@ import {
   requirePlayerId,
   type Envelope,
   type Relationship,
+  type Subgoal,
   type TurnReport,
 } from "./protocol.js";
 import { reflectPlayer } from "./reflect.js";
@@ -31,6 +32,8 @@ import type {
 import { SessionMuxTransport } from "./ws-transport.js";
 
 const DEFAULT_TURN_TIMEOUT_MS = 60_000;
+const MAX_ACTIONS_PER_TURN = 4;
+const MAX_SUBGOAL_NOTES = 5;
 const PLATFORM_URL = "wss://api.whitesandsint.com";
 
 type SessionRecord = {
@@ -44,6 +47,7 @@ type SessionRecord = {
   listeners: Set<EventListener>;
   memory: boolean;
   relationships: Map<string, Relationship>;
+  subgoals: Subgoal[];
 };
 
 /**
@@ -59,8 +63,8 @@ export class AgentServer {
   private connection: PlatformConnection | null = null;
   private readonly sessions = new Map<string, SessionRecord>();
   private readonly listeners = new Set<EventListener>();
-  /** Sessions the platform ended on its own, with the reason turn() reports. */
-  private readonly ended = new Map<string, string>();
+  /** Sessions that ended without stop(), with the error turn() throws. */
+  private readonly ended = new Map<string, () => Error>();
   private readonly inline: InlinePlatform | undefined;
   private memory: SessionMemory | null = null;
   private started = false;
@@ -90,10 +94,8 @@ export class AgentServer {
       onDisconnect: () => this.emit({ type: "disconnected" }),
       onReconnect: () => this.emit({ type: "reconnected" }),
       onSessionLost: (sessionId, message) => this.endSession(sessionId, message),
-      onError: (error) => {
-        log(this.logger, "error", error.message);
-        if (error instanceof ConnectionLostError) this.failInflight(error);
-      },
+      onError: (error) => log(this.logger, "error", error.message),
+      onGiveUp: (reason) => this.loseConnection(reason),
       sessions: () => [...this.sessions.values()].map((session) => ({
         sessionId: session.id,
         sessionToken: session.token,
@@ -107,8 +109,12 @@ export class AgentServer {
    * Reflect the player into tools, register a session, and return a handle.
    * `turn()` on that handle lets the remote model act once.
    */
-  async start(instance: object, options: StartOptions): Promise<AgentHandle> {
-    const playerId = requirePlayerId(options.playerId);
+  async start(instance: object, options: StartOptions = {}): Promise<AgentHandle> {
+    const playerId = this.inline && options.playerId === undefined ? randomUUID() : requirePlayerId(options.playerId);
+    const { maxActions } = options;
+    if (maxActions !== undefined && !(Number.isInteger(maxActions) && maxActions >= 1 && maxActions <= MAX_ACTIONS_PER_TURN)) {
+      throw new Error(`maxActions must be from 1 to ${MAX_ACTIONS_PER_TURN}`);
+    }
     await this.connect();
 
     const reflected = reflectPlayer(instance);
@@ -122,7 +128,10 @@ export class AgentServer {
       ...(memory
         ? {
             actions: {
-              record: (entry) => memory.record(sessionId, name, entry),
+              // An action can finish after its session ended and its history was deleted.
+              record: (entry) => {
+                if (this.sessions.has(sessionId)) memory.record(sessionId, name, entry);
+              },
               done: () => memory.done(sessionId),
             },
           }
@@ -146,6 +155,7 @@ export class AgentServer {
       listeners,
       memory: options?.memory === true,
       relationships: new Map(),
+      subgoals: [],
     };
 
     const onTurnResult = (result: TurnReport) => {
@@ -167,6 +177,8 @@ export class AgentServer {
           tools: reflected.tools,
           instructions,
           ...(options.goal ? { goal: options.goal } : {}),
+          ...(maxActions ? { maxActions } : {}),
+          ...(options.subgoals === false ? { subgoals: false } : {}),
           ...(this.logger ? { logger: this.logger } : {}),
           transport: clientTransport,
           onTurnResult,
@@ -190,7 +202,7 @@ export class AgentServer {
             instructions,
             ...(options.goal ? { goal: options.goal } : {}),
             ...(options.memory ? { memory: true } : {}),
-            ...(options.maxActions ? { maxActions: options.maxActions } : {}),
+            ...(maxActions ? { maxActions } : {}),
             ...(options.subgoals === false ? { subgoals: false } : {}),
           });
           const ack = await started;
@@ -228,7 +240,18 @@ export class AgentServer {
         }
       },
       relationships: () => Object.fromEntries(record.relationships),
+      subgoals: () => structuredClone(record.subgoals),
+      isBusy: () => gate.busy,
     };
+  }
+
+  /**
+   * Close the platform socket without reconnecting. A `start()` that is
+   * waiting rejects. Sessions stay in place and a turn that is waiting keeps
+   * waiting; `close()` stops them. No-op for an inline platform.
+   */
+  interrupt(): void {
+    this.connection?.interrupt();
   }
 
   /** Subscribe to every session plus connection events. Returns unsubscribe. */
@@ -241,20 +264,14 @@ export class AgentServer {
     const session = this.sessions.get(sessionId);
     if (!session) {
       const ended = this.ended.get(sessionId);
-      if (ended) throw new SessionEndedError(ended);
+      if (ended) throw ended();
       throw new Error(`Unknown session ${sessionId}`);
     }
     const timeoutMs = options?.timeoutMs ?? this.options.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS;
-    let outcome: TurnReport;
-    try {
-      outcome = await session.gate.runTurn({
-        timeoutMs,
-        ...(options?.signal ? { signal: options.signal } : {}),
-      });
-    } catch (error) {
-      if (error instanceof ConnectionLostError) throw error;
-      throw error;
-    }
+    const outcome: TurnReport = await session.gate.runTurn({
+      timeoutMs,
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
     if (!outcome.ok) {
       if (outcome.connectionLost) {
         throw new ConnectionLostError(outcome.error ?? "Connection to the platform was lost");
@@ -272,17 +289,20 @@ export class AgentServer {
   }
 
   private emit(event: AgentEvent): void {
+    const session = "sessionId" in event ? this.sessions.get(event.sessionId) : undefined;
+    if (session && event.type === "subgoal" && !event.error) applySubgoal(session.subgoals, event.action, event.args);
     for (const listener of this.listeners) listener(event);
-    if (event.type === "disconnected" || event.type === "reconnected") return;
-    const session = this.sessions.get(event.sessionId);
     if (!session) return;
     for (const listener of session.listeners) listener(event);
   }
 
-  private failInflight(error: ConnectionLostError): void {
-    for (const session of this.sessions.values()) {
-      session.gate.failTurn(error);
+  /** Reconnecting stopped for good, so no session on this connection can go on. */
+  private loseConnection(reason: string): void {
+    const message = `Connection to the platform was lost: ${reason}`;
+    for (const session of [...this.sessions.values()]) {
+      this.dropSession(session, () => new ConnectionLostError(message));
     }
+    this.emit({ type: "connectionLost", error: reason });
   }
 
   private handleEnvelope(envelope: Envelope): void {
@@ -314,6 +334,16 @@ export class AgentServer {
             action: envelope.action ?? "unknown",
             args: envelope.args ?? {},
             error: envelope.error ?? "action failed",
+          });
+          return;
+        }
+        if (envelope.event === "subgoal") {
+          this.emit({
+            type: "subgoal",
+            sessionId: envelope.sessionId,
+            action: envelope.action ?? "unknown",
+            args: envelope.args ?? {},
+            ...(envelope.error ? { error: envelope.error } : {}),
           });
           return;
         }
@@ -389,16 +419,22 @@ export class AgentServer {
   private endSession(sessionId: string, error: string | undefined): void {
     const session = this.sessions.get(sessionId);
     if (!session) return;
-    this.sessions.delete(sessionId);
     const message = error ? `The platform ended this session: ${error}` : "The platform ended this session";
-    this.ended.set(sessionId, message);
     log(this.logger, "warn", `${session.name}: ${message}`);
-    // Tell listeners before the session's listeners are dropped with it.
+    this.dropSession(session, () => new SessionEndedError(message));
     const event: AgentEvent = { type: "sessionEnded", sessionId, error: error ?? "" };
     for (const listener of this.listeners) listener(event);
     for (const listener of session.listeners) listener(event);
-    session.gate.failTurn(new SessionEndedError(message));
+  }
+
+  /** Forget a session that ended on its own. The running turn and every later one throw `error()`. */
+  private dropSession(session: SessionRecord, error: () => Error): void {
+    this.sessions.delete(session.id);
+    this.ended.set(session.id, error);
+    session.subgoals = [];
+    session.gate.failTurn(error());
     session.gate.reset();
+    this.memory?.forget(session.id);
     void session.server.close().catch(() => undefined);
   }
 
@@ -406,7 +442,9 @@ export class AgentServer {
     const session = this.sessions.get(sessionId);
     if (!session) return;
     this.sessions.delete(sessionId);
+    session.subgoals = [];
     session.gate.reset();
+    this.memory?.forget(sessionId);
 
     if (this.inline) {
       await this.inline.stopSession(sessionId);
@@ -415,7 +453,8 @@ export class AgentServer {
       try {
         this.connection.send({ type: "stop_session", sessionId });
       } catch {
-        // connection may already be down
+        // The connection is down, so no reply is coming.
+        this.connection.failSessionEvent(sessionId, "stop", new Error("Not connected to platform"));
       }
       await stopped;
     }
@@ -457,5 +496,22 @@ export class AgentServer {
 
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();
+  }
+}
+
+/** Keep the handle's list in step with the platform's subgoal board. */
+function applySubgoal(subgoals: Subgoal[], action: string, args: Record<string, unknown>): void {
+  const id = String(args.id ?? "");
+  if (!id) return;
+  if (action === "add_subgoal") {
+    subgoals.push({ id, objective: String(args.objective ?? "").trim(), progress: [] });
+    return;
+  }
+  const index = subgoals.findIndex((subgoal) => subgoal.id === id);
+  const subgoal = subgoals[index];
+  if (!subgoal) return;
+  if (action === "complete_subgoal") subgoals.splice(index, 1);
+  if (action === "update_subgoal") {
+    subgoal.progress = [...subgoal.progress, String(args.progress ?? "").trim()].slice(-MAX_SUBGOAL_NOTES);
   }
 }

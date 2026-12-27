@@ -21,6 +21,8 @@ export type PlatformConnectionHandlers = {
   onDisconnect?: () => void;
   onReconnect?: () => void;
   onError?: (error: Error) => void;
+  /** Reconnecting stopped for good: out of attempts, or the platform refused the login. */
+  onGiveUp?: (reason: string) => void;
   /** The platform refused to resume a session after a reconnect: it no longer has it. */
   onSessionLost?: (sessionId: string, message: string) => void;
   sessions?: () => ResumableSession[];
@@ -79,6 +81,16 @@ export class PlatformConnection {
     this.everConnected = true;
     this.reconnectAttempt = 0;
     return account;
+  }
+
+  /** Close the socket for good, without failing the turns that wait on it. */
+  interrupt(): void {
+    this.closed = true;
+    this.stopHeartbeat();
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+    this.failWaiters(new Error("platform connection closed"));
+    this.ws?.terminate();
   }
 
   send(envelope: Envelope): void {
@@ -169,6 +181,8 @@ export class PlatformConnection {
       });
 
       ws.on("message", (data) => {
+        // A replaced socket has nothing more to say.
+        if (settled && this.ws !== ws) return;
         let envelope: Envelope;
         try {
           envelope = JSON.parse(data.toString()) as Envelope;
@@ -268,6 +282,7 @@ export class PlatformConnection {
       this.closed = true;
       const error = new ConnectionLostError("Could not reconnect to the platform");
       this.handlers.onError?.(error);
+      this.handlers.onGiveUp?.(error.message);
       this.failWaiters(error);
       return;
     }
@@ -311,16 +326,19 @@ export class PlatformConnection {
       this.handlers.onReconnect?.();
     } catch (error) {
       this.reconnecting = false;
-      if (this.closed) return;
+      const wrapped = error instanceof Error ? error : new Error(String(error));
+      // A refused login closes the connection too, so look for it before treating closed as "the game closed us".
+      const refused = wrapped instanceof PlatformAuthError || wrapped instanceof ProtocolVersionError;
+      if (this.closed && !refused) return;
       // Drop the socket this attempt opened before trying again.
       const stale = this.ws;
       this.ws = null;
       this.stopHeartbeat();
       stale?.terminate();
-      const wrapped = error instanceof Error ? error : new Error(String(error));
-      if (wrapped instanceof PlatformAuthError || wrapped instanceof ProtocolVersionError) {
+      if (refused) {
         this.closed = true;
         this.handlers.onError?.(wrapped);
+        this.handlers.onGiveUp?.(wrapped.message);
         this.failWaiters(wrapped);
         return;
       }

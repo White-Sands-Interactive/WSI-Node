@@ -1,13 +1,13 @@
 import type { InlinePlatform, StartSessionRequest } from "../types.js";
-import { createScriptedModel, type ToolCallRequest } from "./model.js";
+import { createScriptedModel, type ModelClient, type ScriptEntry } from "./model.js";
 import { loopEventToAgentEvent, SessionLoop } from "./session-loop.js";
 
 /**
- * In-process platform that replays a script of tool calls.
+ * In-process platform that replays a script of tool calls, or asks your own model.
  * Same session loop as production; no network and no platform key.
  */
-export function createTestPlatform(script: ToolCallRequest[]): InlinePlatform {
-  const model = createScriptedModel(script);
+export function createTestPlatform(source: ScriptEntry[] | ModelClient): InlinePlatform {
+  const model = Array.isArray(source) ? createScriptedModel(source) : source;
   const loops = new Map<string, SessionLoop>();
 
   return {
@@ -17,6 +17,8 @@ export function createTestPlatform(script: ToolCallRequest[]): InlinePlatform {
         transport: request.transport,
         instructions: request.instructions,
         ...(request.goal ? { goal: request.goal } : {}),
+        ...(request.maxActions ? { maxActions: request.maxActions } : {}),
+        ...(request.subgoals === false ? { subgoals: false } : {}),
         model,
         ...(request.logger ? { logger: request.logger } : {}),
         onUsage: async (tokens) => {

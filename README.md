@@ -46,7 +46,7 @@ Set the platform key, then start one agent per character. The key belongs to the
 export WSI_PLATFORM_KEY=pk_...
 ```
 
-The SDK connects to `wss://api.whitesandsint.com`.
+The SDK connects to `wss://api.whitesandsint.com`. To use another platform, pass `platformUrl` in code. It is not read from the environment.
 
 ```ts
 import { AgentServer } from "@whitesands/agent-player";
@@ -180,9 +180,10 @@ await using agents = new AgentServer();
 | `ProtocolVersionError` | This SDK and the platform disagree on the protocol |
 | `TurnFailedError` | The action and the retry both failed. `error.attempts` lists both calls |
 | `TurnTimeoutError` | The platform did not finish within `timeoutMs` |
-| `ConnectionLostError` | The socket dropped and the session could not be resumed |
+| `SessionEndedError` | The platform ended this session. Start a new one to keep playing the character |
+| `ConnectionLostError` | The SDK stopped trying to reconnect |
 
-The SDK reconnects with backoff. A disconnected session can be resumed for 30 seconds.
+The SDK reconnects with backoff. A disconnected session can be resumed for 30 seconds. `agents.interrupt()` closes the socket for good. A `start()` that is waiting rejects, a waiting turn keeps waiting, and `agents.close()` is still what stops the sessions.
 
 ```ts
 import { TurnFailedError } from "@whitesands/agent-player";
@@ -231,13 +232,17 @@ const stop = ada.on((event) => {
 });
 ```
 
-Connection events are `disconnected` and `reconnected`. Those have no `sessionId`.
+`subgoal` reports each subgoal call the model makes, and `sessionEnded` a session the platform ended on its own.
+
+Connection events are `disconnected`, `reconnected` and `connectionLost`. Those have no `sessionId`. After `connectionLost` the SDK has stopped trying, and every session has ended.
+
+`handle.subgoals()` returns the active subgoals as `{ id, objective, progress }`. `handle.isBusy()` is true while a turn is being played.
 
 ### Action history
 
 Every `start()` records that character's calls in one SQLite file, `.wsi/agent-memory.sqlite` in the process's current directory. The directory is created on the first `start()`. Deleting it is safe. The next start creates it again.
 
-The next `see()` view includes `done`, oldest first, up to the last 50 calls for that session:
+The next `see()` view includes `done`, oldest first, with the last 50 calls for that session:
 
 ```json
 {
@@ -249,7 +254,7 @@ The next `see()` view includes `done`, oldest first, up to the last 50 calls for
 }
 ```
 
-A refused call is `{ "ok": false, "error": "..." }`. A new `start()` has an empty `done` list. Older rows stay in the file. Two characters on one server share the file and see only their own rows. The name on each row is the `name` passed to `start()`, or the class name.
+A refused call is `{ "ok": false, "error": "..." }`. Calls older than the last 50 are folded into one first entry that counts them, `{ "summary": { "move": 12 }, "lastError": "..." }`. A new `start()` has an empty `done` list, and a session's rows are deleted when it ends. Two characters on one server share the file and see only their own rows. The name on each row is the `name` passed to `start()`, or the class name.
 
 ```ts
 const agents = new AgentServer({
@@ -273,7 +278,7 @@ await agents.start(ferry, {
 
 ### Testing without a platform
 
-`@whitesands/agent-player/testing` runs the same wait, act, and retry loop in memory. The script is the list of tool calls, in order. No key and no socket. `start()` still requires `playerId`.
+`@whitesands/agent-player/testing` runs the same wait, act, and retry loop in memory. The script is the list of tool calls, in order. No key and no socket, and `playerId` is optional.
 
 ```ts
 import { AgentServer } from "@whitesands/agent-player";
@@ -286,6 +291,8 @@ const agents = new AgentServer({
   ]),
 });
 ```
+
+An entry that is a list plays several actions in one turn, up to `maxActions`. The subgoal tools (`add_subgoal`, `update_subgoal`, `complete_subgoal`) work in a script too, and are not a move. Pass a `ModelClient` instead of a script to choose actions in code.
 
 ### Where each piece runs
 
