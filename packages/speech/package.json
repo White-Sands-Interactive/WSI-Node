@@ -1,0 +1,45 @@
+{
+  "name": "@whitesands/speech",
+  "version": "0.1.0",
+  "description": "Turn recorded speech into text in Node.js, on your own machine. English, Russian and Ukrainian.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/White-Sands-Interactive/WSI-Node.git",
+    "directory": "packages/speech"
+  },
+  "homepage": "https://github.com/White-Sands-Interactive/WSI-Node/tree/main/packages/speech#readme",
+  "bugs": {
+    "url": "https://github.com/White-Sands-Interactive/WSI-Node/issues"
+  },
+  "type": "module",
+  "license": "MIT AND Apache-2.0",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    }
+  },
+  "files": [
+    "dist",
+    "assets",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "sideEffects": false,
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "assets": "node scripts/fetch-assets.mjs",
+    "build": "npm run assets && tsup",
+    "prepack": "npm run assets"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

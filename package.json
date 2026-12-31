@@ -43,13 +43,17 @@
     "access": "public"
   },
   "workspaces": [
+    "packages/*",
     "examples/*"
   ],
   "scripts": {
-    "build": "tsup && npm run build -w @wsi/forest-example && npm run build -w @wsi/courier-example && npm run build -w @wsi/ferry-example && npm run build -w @wsi/town-example",
-    "docs": "typedoc",
+    "build:speech": "npm run build -w @whitesands/speech",
+    "build:sdk": "npm run build:speech && tsup",
+    "build": "npm run build:sdk && npm run build -w @wsi/forest-example && npm run build -w @wsi/courier-example && npm run build -w @wsi/ferry-example && npm run build -w @wsi/town-example",
+    "docs": "npm run build:speech && typedoc",
     "clean": "rm -rf dist docs",
-    "release": "tsup && node scripts/publish.mjs",
+    "release": "npm run build:sdk && node scripts/publish.mjs",
+    "pretest": "npm run build:speech",
     "test": "vitest run",
     "test:watch": "vitest",
     "forest": "npm run start -w @wsi/forest-example --",
