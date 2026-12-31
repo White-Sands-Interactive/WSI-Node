@@ -30,6 +30,11 @@
       "types": "./dist/protocol.d.ts",
       "import": "./dist/protocol.js",
       "require": "./dist/protocol.cjs"
+    },
+    "./speech": {
+      "types": "./dist/speech.d.ts",
+      "import": "./dist/speech.js",
+      "require": "./dist/speech.cjs"
     }
   },
   "files": [
@@ -66,6 +71,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",
+    "@whitesands/speech": "^0.1.0",
     "better-sqlite3": "^12.11.1",
     "ws": "^8.18.1",
     "zod": "^3.24.2",

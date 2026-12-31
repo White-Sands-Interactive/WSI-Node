@@ -5,6 +5,7 @@ export default defineConfig({
     index: "src/index.ts",
     testing: "src/testing.ts",
     protocol: "src/protocol.ts",
+    speech: "src/speech.ts",
   },
   format: ["esm", "cjs"],
   dts: {

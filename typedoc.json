@@ -1,5 +1,5 @@
 {
-  "entryPoints": ["src/index.ts", "src/testing.ts", "src/protocol.ts"],
+  "entryPoints": ["src/index.ts", "src/testing.ts", "src/protocol.ts", "src/speech.ts"],
   "out": "docs",
   "excludePrivate": true,
   "excludeInternal": true,

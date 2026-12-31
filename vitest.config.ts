@@ -8,6 +8,7 @@ export default defineConfig({
     alias: [
       { find: "@whitesands/agent-player/testing", replacement: path.join(player, "testing.ts") },
       { find: "@whitesands/agent-player/protocol", replacement: path.join(player, "protocol.ts") },
+      { find: "@whitesands/agent-player/speech", replacement: path.join(player, "speech.ts") },
       { find: "@whitesands/agent-player", replacement: path.join(player, "index.ts") },
     ],
   },

@@ -328,6 +328,7 @@ const agents = new AgentServer({
 | Path | Role |
 | --- | --- |
 | `src` | The published SDK |
+| `packages/speech` | `@whitesands/speech`, speech to text |
 | `examples/forest` | Two villagers, reflected methods |
 | `examples/courier` | Zod arguments and a goal |
 | `examples/ferry` | One passenger chosen each turn |
@@ -396,3 +397,22 @@ WSI_PLATFORM_KEY=pk_... TOWN_CAST_IDS='Mia=<uuid>,Finn=<uuid>,Ruby=<uuid>,Leo=<u
 ```
 
 Open `http://localhost:8080`. `DEMO=1` turns on the hosted-demo extras: a visitor cap, an optional `TOWN_PASSCODE`, `/health`, and a usage log.
+
+## Speech
+
+Players can talk instead of typing. `speech` turns a recording into text, and `world.say` delivers it to the characters:
+
+```ts
+import { speech } from "@whitesands/agent-player/speech";
+
+await speech.start(); // optional: load the model early
+
+const text = await speech.toText(samples, "en");
+world.say("Alex", text);
+```
+
+`samples` is a `Float32Array` of mono audio at 16 kHz. The language is `"en"`, `"ru"` or `"uk"`, and is not detected. Your game records the player and, if it runs on a server, sends the audio there.
+
+`world.say` keeps the first 300 characters of a line. It returns `0` when nobody heard it, which includes a speaker who is not a player in the world.
+
+The model runs on your machine, in its own thread, and uses about 275 MiB of memory once loaded. If you bundle your server, mark `@whitesands/speech` as external. See its [README](packages/speech/README.md) for the rest.
