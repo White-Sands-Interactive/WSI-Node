@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.0
+
+- `@whitesands/agent-player/speech` turns a player's recorded speech into text on your own machine: `await speech.toText(samples, "en")`. It understands English, Russian and Ukrainian. It comes from the new `@whitesands/speech` package, which adds about 37 MB to an install. Nothing is loaded until you use it.
+
 ## 1.4.0
 
 - The model's subgoals reach the game: a `subgoal` event, and `handle.subgoals()` for the active ones. The event was dropped before.
