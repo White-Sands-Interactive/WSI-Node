@@ -1,26 +1,29 @@
 import { execSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import path from "node:path";
 
-const pkg = JSON.parse(readFileSync("package.json", "utf8"));
-const current = pkg.version;
+// The SDK depends on the speech package, so speech goes first. A failure stops here, before the SDK is published.
+for (const dir of ["packages/speech", "."]) {
+  const { name, version } = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8"));
 
-let published = "";
-try {
-  published = execSync(`npm view ${pkg.name} version`, {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  }).trim();
-} catch (error) {
-  const detail = `${error.stdout ?? ""}\n${error.stderr ?? ""}`;
-  if (!detail.includes("E404") && !detail.includes("404")) {
-    throw error;
+  let published = "";
+  try {
+    published = execSync(`npm view ${name} version`, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  } catch (error) {
+    const detail = `${error.stdout ?? ""}\n${error.stderr ?? ""}`;
+    if (!detail.includes("E404") && !detail.includes("404")) {
+      throw error;
+    }
   }
-}
 
-if (published === current) {
-  console.log(`${pkg.name}@${current} is already on npm`);
-  process.exit(0);
-}
+  if (published === version) {
+    console.log(`${name}@${version} is already on npm`);
+    continue;
+  }
 
-console.log(`publishing ${pkg.name}@${current}`);
-execSync("npm publish --access public", { stdio: "inherit" });
+  console.log(`publishing ${name}@${version}`);
+  execSync("npm publish --access public", { cwd: dir, stdio: "inherit" });
+}

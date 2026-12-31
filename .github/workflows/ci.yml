@@ -16,6 +16,10 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
+      - uses: actions/cache@v4
+        with:
+          path: packages/speech/assets
+          key: speech-assets-${{ hashFiles('packages/speech/assets.json') }}
       - run: npm ci
       - run: npm run build
       - run: npm test
@@ -29,5 +33,9 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - uses: actions/cache@v4
+        with:
+          path: packages/speech/assets
+          key: speech-assets-${{ hashFiles('packages/speech/assets.json') }}
       - run: npm ci
       - run: npm run docs
